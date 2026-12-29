@@ -10,7 +10,9 @@ import { throwIfAborted, createAbortedError } from "../utils/ingestJobs";
 import { isSearchResultUrl, isSearchResultName } from "../utils/productMatchability";
 import { HttpError, IngestAbortedError } from "../utils/httpError";
 import { field, fieldText, isObject, type JsonObject } from "../utils/json";
+import { logError } from "../utils/logger";
 import type { ProductInput } from "../types/domain";
+import { isOlostepConfigured, scrapeHtmlPages, scrapeUrl } from "./olostepService";
 
 const DELAY_MS = 400;
 const FETCH_TIMEOUT_MS = 15000;
@@ -85,7 +87,7 @@ const pathOf = (url: string) => {
   }
 };
 
-const fetchPage = async (url: string, signal?: AbortSignal) => {
+const fetchDirectPage = async (url: string, signal?: AbortSignal) => {
   throwIfAborted(signal);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -122,6 +124,26 @@ const fetchPage = async (url: string, signal?: AbortSignal) => {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
+};
+
+const fetchPage = async (url: string, signal?: AbortSignal) => {
+  throwIfAborted(signal);
+  // robots.txt and sitemaps stay on a direct fetch: they are policy/XML files.
+  const directOnly = /robots\.txt($|\?)/i.test(url) || isSitemapUrl(url);
+  if (directOnly) return fetchDirectPage(url, signal);
+
+  try {
+    const scraped = await scrapeUrl(url, signal);
+    throwIfAborted(signal);
+    if (scraped.html) {
+      return { html: scraped.html, finalUrl: scraped.url || url };
+    }
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error instanceof IngestAbortedError) throw error;
+    logError("olostep.scrape", error, { url });
+  }
+  return { html: "", finalUrl: url };
 };
 
 const locTags = (xml: string) =>
@@ -537,6 +559,13 @@ const fetchWebsiteProducts = async ({
   signal,
   onBatch,
 }: WebsiteFetchOptions = {}) => {
+  if (!isOlostepConfigured()) {
+    throw new HttpError(
+      "Olostep is not set up yet: add OLOSTEP_API_KEY to the server .env.",
+      503
+    );
+  }
+
   const parsed = assertHttpUrl(url);
   await assertPublicUrl(parsed.toString());
   const origin = parsed.origin;
@@ -587,17 +616,18 @@ const fetchWebsiteProducts = async ({
     }
 
     console.log(
-      `[scrape] origin=${origin} sitemap=${sitemapUrls.length} listing=${listingUrls.length} fetch=${productUrls.length}`
+      `[scrape] origin=${origin} sitemap=${sitemapUrls.length} listing=${listingUrls.length} fetch=${productUrls.length} via=olostep`
     );
 
-    for (const pageUrl of productUrls) {
-      throwIfAborted(signal, products);
-      const { html, finalUrl } = await fetchPage(pageUrl, signal);
-      if (html) {
-        const product = extractProduct(html, finalUrl);
+    try {
+      await scrapeHtmlPages(productUrls, signal, async ({ html, url: pageUrl }) => {
+        throwIfAborted(signal, products);
+        const product = extractProduct(html, pageUrl);
         if (product) await addProduct(product);
-      }
-      await sleep(DELAY_MS, signal);
+      });
+    } catch (error) {
+      throwIfAborted(signal, products);
+      throw error;
     }
 
     await flush(true);

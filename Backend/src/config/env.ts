@@ -23,6 +23,8 @@ const AI_MAX_CHECKS = Number(process.env.AI_MAX_CHECKS) || 100;
 const AI_CONCURRENCY = Number(process.env.AI_CONCURRENCY) || 3;
 // Most new descriptions one "write descriptions" run may generate.
 const AI_MAX_DESCRIPTIONS = Number(process.env.AI_MAX_DESCRIPTIONS) || 50;
+// Read on the server only. Never send this to the browser.
+const OLOSTEP_API_KEY = process.env.OLOSTEP_API_KEY || "";
 
 const assertTokenEncryptionKey = () => {
   if (!TOKEN_ENCRYPTION_KEY) {
@@ -53,5 +55,6 @@ export {
   AI_MAX_CHECKS,
   AI_CONCURRENCY,
   AI_MAX_DESCRIPTIONS,
+  OLOSTEP_API_KEY,
   assertTokenEncryptionKey,
 };

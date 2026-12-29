@@ -5,6 +5,7 @@ import Product, { type ProductRecord } from "../models/productModel";
 import { fetchBigCommerceProducts } from "../services/bigcommerceService";
 import { parseExcelProducts } from "../services/excelService";
 import { fetchWebsiteProducts } from "../services/websiteScrapeService";
+import { isOlostepConfigured } from "../services/olostepService";
 import { fetchRestProducts } from "../services/restApiService";
 import { logError } from "../utils/logger";
 import { beginIngest, abortIngestJob, endIngest } from "../utils/ingestJobs";
@@ -297,6 +298,11 @@ const catalogController = {
         if (!catalog.url) {
           return reply(400, {
             message: "Add a competitor website URL before ingesting",
+          });
+        }
+        if (!isOlostepConfigured()) {
+          return reply(503, {
+            message: "Olostep is not set up yet: add OLOSTEP_API_KEY to the server .env.",
           });
         }
         fetched = await fetchWebsiteProducts({
