@@ -126,36 +126,54 @@ const fetchDirectPage = async (url: string, signal?: AbortSignal) => {
   }
 };
 
+const isChallengePage = (html: string) =>
+  /just a moment/i.test(html) && /cloudflare|cf-browser-verification|challenge-platform/i.test(html);
+
+const fetchOlostepPage = async (url: string, signal?: AbortSignal) => {
+  const scraped = await scrapeUrl(url, signal);
+  throwIfAborted(signal);
+  const html = scraped.html || scraped.markdown || "";
+  if (!html || isChallengePage(html)) return { html: "", finalUrl: scraped.url || url };
+  return { html, finalUrl: scraped.url || url };
+};
+
 const fetchPage = async (url: string, signal?: AbortSignal) => {
   throwIfAborted(signal);
-  // robots.txt and sitemaps stay on a direct fetch: they are policy/XML files.
-  const directOnly = /robots\.txt($|\?)/i.test(url) || isSitemapUrl(url);
-  if (directOnly) return fetchDirectPage(url, signal);
-
   try {
-    const scraped = await scrapeUrl(url, signal);
-    throwIfAborted(signal);
-    if (scraped.html) {
-      return { html: scraped.html, finalUrl: scraped.url || url };
-    }
+    const scraped = await fetchOlostepPage(url, signal);
+    if (scraped.html) return scraped;
   } catch (error) {
     throwIfAborted(signal);
     if (error instanceof IngestAbortedError) throw error;
     logError("olostep.scrape", error, { url });
   }
+
+  // Direct fetch is a fallback for robots.txt and sitemaps when Olostep misses.
+  if (/robots\.txt($|\?)/i.test(url) || isSitemapUrl(url)) {
+    const direct = await fetchDirectPage(url, signal);
+    if (direct.html && !isChallengePage(direct.html)) return direct;
+  }
   return { html: "", finalUrl: url };
 };
 
+const decodeXml = (value: unknown) =>
+  text(value)
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+
 const locTags = (xml: string) =>
   [...String(xml).matchAll(/<loc>\s*([^<]+)\s*<\/loc>/gi)].map((match) =>
-    text(match[1])
+    decodeXml(match[1])
   );
 
 const sitemapUrlEntries = (xml: string) =>
   [...String(xml).matchAll(/<url>([\s\S]*?)<\/url>/gi)].map((match) => {
     const block = match[1];
     return {
-      loc: text((block.match(/<loc>\s*([^<]+)/i) || [])[1]),
+      loc: decodeXml((block.match(/<loc>\s*([^<]+)/i) || [])[1]),
       priority: Number((block.match(/<priority>\s*([^<]+)/i) || [])[1]) || 0,
       images: (block.match(/<image:image>/gi) || []).length,
     };
@@ -168,32 +186,36 @@ const parseRobots = (body: string) => {
   const lines = String(body || "").split(/\r?\n/);
   let applies = false;
   const disallows: string[] = [];
+  const sitemaps: string[] = [];
   for (const raw of lines) {
     const line = raw.split("#")[0].trim();
     if (!line) continue;
     const [key, ...rest] = line.split(":");
     const value = rest.join(":").trim();
     const field = String(key || "").toLowerCase();
-    if (field === "user-agent") {
+    if (field === "sitemap" && value) {
+      sitemaps.push(value);
+    } else if (field === "user-agent") {
       applies = value === "*" || /catalogiq/i.test(value);
     } else if (applies && field === "disallow" && value) {
       disallows.push(value);
     }
   }
-  return (url: string) => {
+  const allowed = (url: string) => {
     const path = pathOf(url);
     return !disallows.some(
       (rule) => rule !== "" && (rule === "/" || path.startsWith(rule))
     );
   };
+  return { allowed, sitemaps };
 };
 
 // Whether robots.txt lets us fetch a URL.
 type RobotsCheck = (url: string) => boolean;
 
-const loadRobots = async (origin: string, signal?: AbortSignal): Promise<RobotsCheck> => {
+const loadRobots = async (origin: string, signal?: AbortSignal) => {
   const { html } = await fetchPage(`${origin}/robots.txt`, signal);
-  if (!html) return () => true;
+  if (!html) return { allowed: (() => true) as RobotsCheck, sitemaps: [] as string[] };
   return parseRobots(html);
 };
 
@@ -203,7 +225,8 @@ const isSkippedUrl = (url: string) =>
   SKIP_PATH.test(pathOf(url)) ||
   /^(mailto:|tel:|javascript:)/i.test(url);
 
-const isSitemapUrl = (url: string) => /\.xml($|\?)/i.test(url) || /sitemap/i.test(url);
+const isSitemapUrl = (url: string) =>
+  /\.xml($|\?)/i.test(url) || /sitemap/i.test(url) || /xmlsitemap\.php/i.test(url);
 
 // JSON-LD blocks (schema.org data) embedded in the page; the shape varies by site.
 const jsonLdNodes = ($: CheerioAPI) => {
@@ -288,6 +311,7 @@ const isCategoryPage = ($: CheerioAPI) => {
   const bodyClass = $("body").attr("class") || "";
   const ogType = text($('meta[property="og:type"]').attr("content")).toLowerCase();
   if (/\bcatalog-category-view\b/.test(bodyClass)) return true;
+  if (/pageType--category/i.test(bodyClass)) return true;
   if (ogType === "product.group") return true;
   if (/\bpage-products\b/.test(bodyClass) && !/\bcatalog-product-view\b/.test(bodyClass)) {
     return true;
@@ -299,6 +323,7 @@ const isProductPage = ($: CheerioAPI) => {
   const bodyClass = $("body").attr("class") || "";
   const ogType = text($('meta[property="og:type"]').attr("content")).toLowerCase();
   if (/\bcatalog-product-view\b/.test(bodyClass)) return true;
+  if (/pageType--product/i.test(bodyClass)) return true;
   if (ogType === "product" || ogType === "product.item") return true;
   return (
     $("#product_addtocart_form").length > 0 &&
@@ -318,7 +343,9 @@ const extractSku = ($: CheerioAPI, productNode: JsonObject | undefined) => {
     text($root.find('[itemprop="sku"]').first().attr("content")) ||
     text($root.find('[itemprop="sku"]').first().text()) ||
     text($root.find(".product.attribute.sku .value").first().text()) ||
-    text($root.find("[data-product-sku]").first().attr("data-product-sku"))
+    text($root.find("[data-product-sku]").first().attr("data-product-sku")) ||
+    text($root.find("[data-product-sku]").first().text()) ||
+    text($(".productView-info-value").first().text())
   );
 };
 
@@ -375,7 +402,8 @@ const extractProduct = (html: string, pageUrl: string): ProductInput | null => {
         $root
           .find(".product-info-price .price, .price-wrapper .price")
           .first()
-          .text()
+          .text() ||
+        $("[data-product-price-without-tax]").first().text()
     ),
     currency:
       text(field(offer, "priceCurrency")) ||
@@ -406,7 +434,9 @@ const findProductLinks = (html: string, pageUrl: string, origin: string) => {
     }
   }
 
-  $("a.product-item-link, a.product-item-photo").each((_, el) => {
+  $(
+    "a.product-item-link, a.product-item-photo, article.card a, .card-title a, .card-figure a, .card-figure__link, [data-product-id] a"
+  ).each((_, el) => {
     const absolute = toAbsolute(pageUrl, $(el).attr("href"));
     if (absolute && sameHost(origin, absolute) && !isSkippedUrl(absolute)) {
       links.add(absolute.split("#")[0]);
@@ -433,7 +463,7 @@ const findListingLinks = (html: string, pageUrl: string, origin: string) => {
   const $ = cheerio.load(html);
   const links = new Set<string>();
   $(
-    "a.action.next, a[rel='next'], link[rel='next'], .pages a, a.level-top, .navigation a, nav.navigation a, .categories a"
+    "a.action.next, a[rel='next'], link[rel='next'], .pages a, a.level-top, .navigation a, nav.navigation a, .categories a, .navPages a, .navPages-action, .pagination a, a.pagination-link, .papaSupermarket-subcategories-grid a"
   ).each((_, el) => {
     const absolute = toAbsolute(pageUrl, $(el).attr("href"));
     if (
@@ -448,8 +478,15 @@ const findListingLinks = (html: string, pageUrl: string, origin: string) => {
   return [...links];
 };
 
-const collectSitemapUrls = async (origin: string, allowed: RobotsCheck, signal?: AbortSignal) => {
+const collectSitemapUrls = async (
+  origin: string,
+  allowed: RobotsCheck,
+  signal: AbortSignal | undefined,
+  robotsSitemaps: string[] = []
+) => {
   const seeds = [
+    ...robotsSitemaps,
+    `${origin}/xmlsitemap.php`,
     `${origin}/sitemap.xml`,
     `${origin}/sitemap_index.xml`,
     `${origin}/media/sitemap/sitemap.xml`,
@@ -491,8 +528,9 @@ const collectSitemapUrls = async (origin: string, allowed: RobotsCheck, signal?:
         !isSitemapUrl(entry.loc) &&
         !isSkippedUrl(entry.loc)
     );
+    const productSitemap = /product/i.test(sitemapUrl);
     const productEntries = entries.filter(isLikelyProductSitemapEntry);
-    const chosen = productEntries.length ? productEntries : entries;
+    const chosen = productSitemap || !productEntries.length ? entries : productEntries;
 
     for (const entry of chosen) {
       urls.add(entry.loc.split("#")[0]);
@@ -570,7 +608,7 @@ const fetchWebsiteProducts = async ({
   await assertPublicUrl(parsed.toString());
   const origin = parsed.origin;
   const startUrl = parsed.toString();
-  const allowed = await loadRobots(origin, signal);
+  const { allowed, sitemaps } = await loadRobots(origin, signal);
   const products: ProductInput[] = [];
   const seenSku = new Set<string>();
   let batch: ProductInput[] = [];
@@ -594,7 +632,7 @@ const fetchWebsiteProducts = async ({
 
   try {
     throwIfAborted(signal, products);
-    const sitemapUrls = await collectSitemapUrls(origin, allowed, signal);
+    const sitemapUrls = await collectSitemapUrls(origin, allowed, signal, sitemaps);
     const listingLimit =
       sitemapUrls.length >= 200 ? 15 : MAX_LISTING_PAGES;
     const listingUrls = await collectListingUrls(
