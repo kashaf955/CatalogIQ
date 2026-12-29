@@ -106,7 +106,7 @@ const CatalogDetail = () => {
           {
             withCredentials: true,
             signal: controller.signal,
-            timeout: 15 * 60 * 1000,
+            timeout: kind === "website" ? 60 * 60 * 1000 : 15 * 60 * 1000,
           }
         );
       }
@@ -286,10 +286,10 @@ const CatalogDetail = () => {
 
         {kind === "website" ? (
           <p className="mt-6 text-sm text-mute">
-            Crawl {catalog.url || "the competitor website"} from its sitemap and
-            catalog pages, then save their products here. Matching runs locally
-            afterward. Stop anytime — products found so far are saved. A run
-            visits up to 1,500 product pages.
+            Crawl {catalog.url || "the competitor website"} with Olostep from
+            its sitemap and catalog pages, then save their products here.
+            Matching runs locally afterward. Stop anytime — products found so
+            far are saved. A run visits up to 1,500 product pages.
           </p>
         ) : null}
 
@@ -313,7 +313,7 @@ const CatalogDetail = () => {
               stopping
                 ? "Stopping ingest..."
                 : kind === "website"
-                  ? "Crawling competitor catalog. Products save as they are found."
+                  ? "Scraping competitor catalog with Olostep. Products save as they are found."
                   : kind === "api"
                     ? "Fetching products. Keep this page open."
                     : "Uploading and importing products..."
