@@ -1,4 +1,4 @@
-import { fetch } from "undici";
+import { Agent, fetch } from "undici";
 import { OLOSTEP_API_KEY } from "../config/env";
 import { HttpError } from "../utils/httpError";
 import { field, fieldText, isObject } from "../utils/json";
@@ -13,6 +13,17 @@ const BATCH_TIMEOUT_MS = 30 * 60 * 1000;
 const RETRIEVE_ATTEMPTS = 4;
 const RETRIEVE_CONCURRENCY = 4;
 const MAX_ITEM_PAGES = 1000;
+const CONNECT_TIMEOUT_MS = 30_000;
+const REQUEST_RETRIES = 4;
+// A map "can take up to 120 seconds for complex websites" (docs), so wait
+// longer than that for response headers.
+const dispatcher = new Agent({
+  connect: { timeout: CONNECT_TIMEOUT_MS },
+  headersTimeout: 150_000,
+  bodyTimeout: 180_000,
+});
+const MAP_MAX_PAGES = 10;
+const MAP_MAX_URLS = 50_000;
 
 const isOlostepConfigured = () => Boolean(OLOSTEP_API_KEY);
 
@@ -82,6 +93,49 @@ const contentFromResult = async (
   return { html, markdown, jsonContent };
 };
 
+const isRetryableStatus = (status: number) =>
+  status === 429 || status === 502 || status === 503 || status === 504;
+
+const isRetryableError = (error: unknown) => {
+  if (error instanceof HttpError) return isRetryableStatus(error.status);
+  if (!(error instanceof Error) || error.name === "AbortError") return false;
+  const cause = error.cause instanceof Error ? error.cause.message : "";
+  return /fetch failed|Connect Timeout|ECONNRESET|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|socket/i.test(
+    `${error.message} ${cause}`
+  );
+};
+
+const olostepFetch = async (
+  url: string,
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  }
+) => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < REQUEST_RETRIES; attempt += 1) {
+    try {
+      const response = await fetch(url, { ...init, dispatcher });
+      if (isRetryableStatus(response.status) && attempt < REQUEST_RETRIES - 1) {
+        console.log(`[olostep] retry ${attempt + 1} status=${response.status}`);
+        await sleep(1000 * (attempt + 1), init.signal);
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (init.signal?.aborted || !isRetryableError(error) || attempt === REQUEST_RETRIES - 1) {
+        throw error;
+      }
+      console.log(`[olostep] retry ${attempt + 1} network error`);
+      await sleep(1000 * (attempt + 1), init.signal);
+    }
+  }
+  throw lastError;
+};
+
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -107,7 +161,7 @@ const retrieveContent = async (
   const params = new URLSearchParams({ retrieve_id: retrieveId });
   for (const format of formats) params.append("formats", format);
 
-  const response = await fetch(`${OLOSTEP_BASE}/retrieve?${params}`, {
+  const response = await olostepFetch(`${OLOSTEP_BASE}/retrieve?${params}`, {
     headers: {
       Authorization: `Bearer ${OLOSTEP_API_KEY}`,
       Accept: "application/json",
@@ -151,7 +205,7 @@ const scrapeUrl = async (
   }
 
   return withTimeout(signal, async (timeoutSignal) => {
-    const response = await fetch(`${OLOSTEP_BASE}/scrapes`, {
+    const response = await olostepFetch(`${OLOSTEP_BASE}/scrapes`, {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({
@@ -188,7 +242,7 @@ const getScrape = async (scrapeId: string, signal?: AbortSignal) => {
   if (!scrapeId) throw new HttpError("Scrape id is required", 400);
 
   return withTimeout(signal, async (timeoutSignal) => {
-    const response = await fetch(
+    const response = await olostepFetch(
       `${OLOSTEP_BASE}/scrapes/${encodeURIComponent(scrapeId)}`,
       {
         headers: {
@@ -218,7 +272,7 @@ const getScrape = async (scrapeId: string, signal?: AbortSignal) => {
 };
 
 const olostepGet = async (path: string, signal?: AbortSignal) => {
-  const response = await fetch(`${OLOSTEP_BASE}${path}`, {
+  const response = await olostepFetch(`${OLOSTEP_BASE}${path}`, {
     headers: {
       Authorization: `Bearer ${OLOSTEP_API_KEY}`,
       Accept: "application/json",
@@ -234,7 +288,7 @@ const createBatch = async (urls: string[], signal?: AbortSignal) => {
   if (!OLOSTEP_API_KEY) {
     throw new HttpError("Olostep is not configured", 503);
   }
-  const response = await fetch(`${OLOSTEP_BASE}/batches`, {
+  const response = await olostepFetch(`${OLOSTEP_BASE}/batches`, {
     method: "POST",
     headers: authHeaders(),
     body: JSON.stringify({
@@ -257,14 +311,19 @@ const waitForBatch = async (batchId: string, signal?: AbortSignal) => {
   const deadline = Date.now() + BATCH_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
-    const payload = await olostepGet(
-      `/batches/${encodeURIComponent(batchId)}`,
-      signal
-    );
-    const status = fieldText(payload, "status");
-    if (status === "completed") return payload;
-    if (status === "failed") {
-      throw new HttpError(`Olostep batch ${batchId} failed`, 502);
+    try {
+      const payload = await olostepGet(
+        `/batches/${encodeURIComponent(batchId)}`,
+        signal
+      );
+      const status = fieldText(payload, "status");
+      if (status === "completed") return payload;
+      if (status === "failed") {
+        throw new HttpError(`Olostep batch ${batchId} failed`, 502);
+      }
+    } catch (error) {
+      if (signal?.aborted || !isRetryableError(error)) throw error;
+      console.log(`[olostep] batch=${batchId} poll failed, retrying`);
     }
     await sleep(BATCH_POLL_MS, signal);
   }
@@ -387,8 +446,61 @@ const scrapeHtmlPages = async (
   }
 };
 
+// POST /v1/maps: every URL Olostep knows for a site, in one call (~1 credit,
+// plus 1 per extra 1000 URLs). Large sites page with a string `cursor` sent
+// back in the body; the response omits it (or sends null) on the last page.
+const mapSiteUrls = async (url: string, signal?: AbortSignal) => {
+  if (!OLOSTEP_API_KEY) {
+    throw new HttpError("Olostep is not configured", 503);
+  }
+  const urls: string[] = [];
+  let cursor: string | null = null;
+  const seen = new Set<string>();
+
+  for (let page = 0; page < MAP_MAX_PAGES && urls.length < MAP_MAX_URLS; page += 1) {
+    const response = await olostepFetch(`${OLOSTEP_BASE}/maps`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(cursor ? { url, cursor } : { url }),
+      signal,
+    });
+    const payload: unknown = await response.json().catch(() => null);
+    if (!response.ok) throw olostepError(payload, response.status);
+
+    const pageUrls = field(payload, "urls");
+    if (Array.isArray(pageUrls)) {
+      for (const item of pageUrls) if (typeof item === "string") urls.push(item);
+    }
+    const next = fieldText(payload, "cursor");
+    if (!next || seen.has(next)) break;
+    seen.add(next);
+    cursor = next;
+  }
+  return urls.slice(0, MAP_MAX_URLS);
+};
+
+// Credits left on the account, or null when the balance cannot be read
+// (the scrape still runs; Olostep answers 402 if credits run out).
+const getCredits = async (signal?: AbortSignal): Promise<number | null> => {
+  if (!OLOSTEP_API_KEY) return null;
+  try {
+    // Documented without /v1: https://api.olostep.com/user/credits/info
+    const response = await olostepFetch("https://api.olostep.com/user/credits/info", {
+      headers: { Authorization: `Bearer ${OLOSTEP_API_KEY}`, Accept: "application/json" },
+      signal,
+    });
+    if (!response.ok) return null;
+    const credits = Number(field(await response.json().catch(() => null), "credits"));
+    return Number.isFinite(credits) ? credits : null;
+  } catch {
+    return null;
+  }
+};
+
 export {
   isOlostepConfigured,
+  mapSiteUrls,
+  getCredits,
   scrapeUrl,
   scrapeHtmlPages,
   getScrape,

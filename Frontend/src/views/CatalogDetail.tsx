@@ -286,10 +286,11 @@ const CatalogDetail = () => {
 
         {kind === "website" ? (
           <p className="mt-6 text-sm text-mute">
-            Crawl {catalog.url || "the competitor website"} with Olostep from
-            its sitemap and catalog pages, then save their products here.
-            Matching runs locally afterward. Stop anytime — products found so
-            far are saved. A run visits up to 1,500 product pages.
+            Map {catalog.url || "the competitor website"} with Olostep (its
+            sitemap and catalog pages if the map finds nothing), then scrape
+            the pages and save their products here. Matching runs locally
+            afterward. Stop anytime — products found so far are saved. A run
+            visits up to 1,500 pages, fewer if your Olostep credits run lower.
           </p>
         ) : null}
 

@@ -12,7 +12,13 @@ import { HttpError, IngestAbortedError } from "../utils/httpError";
 import { field, fieldText, isObject, type JsonObject } from "../utils/json";
 import { logError } from "../utils/logger";
 import type { ProductInput } from "../types/domain";
-import { isOlostepConfigured, scrapeHtmlPages, scrapeUrl } from "./olostepService";
+import {
+  getCredits,
+  isOlostepConfigured,
+  mapSiteUrls,
+  scrapeHtmlPages,
+  scrapeUrl,
+} from "./olostepService";
 
 const DELAY_MS = 400;
 const FETCH_TIMEOUT_MS = 15000;
@@ -21,6 +27,8 @@ const MAX_SITEMAP_URLS = 8000;
 const MAX_LISTING_PAGES = 60;
 const MAX_PRODUCT_PAGES = 1500;
 const BATCH_SIZE = 25;
+// Credits kept back so a crawl never spends the account down to zero.
+const CREDIT_RESERVE = 5;
 
 const SKIP_PATH =
   /\/(checkout|cart|customer|account|wishlist|catalogsearch|search|contact|blog|privacy|login|register|admin|rest\/|graphql)(\/|\?|$)/i;
@@ -132,7 +140,8 @@ const isChallengePage = (html: string) =>
 const fetchOlostepPage = async (url: string, signal?: AbortSignal) => {
   const scraped = await scrapeUrl(url, signal);
   throwIfAborted(signal);
-  const html = scraped.html || scraped.markdown || "";
+  // Only HTML: callers parse it with cheerio, which cannot read markdown.
+  const html = scraped.html || "";
   if (!html || isChallengePage(html)) return { html: "", finalUrl: scraped.url || url };
   return { html, finalUrl: scraped.url || url };
 };
@@ -227,6 +236,26 @@ const isSkippedUrl = (url: string) =>
 
 const isSitemapUrl = (url: string) =>
   /\.xml($|\?)/i.test(url) || /sitemap/i.test(url) || /xmlsitemap\.php/i.test(url);
+
+// Files that are never product pages (scraping them would only spend credits).
+const ASSET_PATH = /\.(jpe?g|png|gif|webp|svg|ico|pdf|zip|css|js|json|txt|mp4|webm)$/i;
+
+// Tracking parameters search engines and ads add (Olostep's map returns URLs
+// with Google's srsltid). Without removing them one page appears many times.
+const TRACKING_PARAM = /^(srsltid|utm_[a-z]+|gclid|gbraid|wbraid|fbclid|msclkid|mc_cid|mc_eid|_ga|_gl)$/i;
+
+const cleanUrl = (url: string) => {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = "";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (TRACKING_PARAM.test(key)) parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+};
 
 // JSON-LD blocks (schema.org data) embedded in the page; the shape varies by site.
 const jsonLdNodes = ($: CheerioAPI) => {
@@ -632,30 +661,74 @@ const fetchWebsiteProducts = async ({
 
   try {
     throwIfAborted(signal, products);
-    const sitemapUrls = await collectSitemapUrls(origin, allowed, signal, sitemaps);
-    const listingLimit =
-      sitemapUrls.length >= 200 ? 15 : MAX_LISTING_PAGES;
-    const listingUrls = await collectListingUrls(
-      origin,
-      startUrl,
-      allowed,
-      signal,
-      listingLimit
-    );
+
+    // 1. Find the site's pages. Olostep's map returns every known URL in one
+    //    call; the sitemap + listing crawl (one scrape per page) is the fallback.
+    let candidates: string[] = [];
+    let via = "map";
+    try {
+      candidates = await mapSiteUrls(startUrl, signal);
+    } catch (error) {
+      throwIfAborted(signal, products);
+      logError("olostep.map", error, { origin });
+    }
+    if (candidates.length === 0) {
+      via = "sitemap";
+      const sitemapUrls = await collectSitemapUrls(origin, allowed, signal, sitemaps);
+      const listingLimit = sitemapUrls.length >= 200 ? 15 : MAX_LISTING_PAGES;
+      const listingUrls = await collectListingUrls(
+        origin,
+        startUrl,
+        allowed,
+        signal,
+        listingLimit
+      );
+      candidates = [...listingUrls, ...sitemapUrls];
+    }
+
+    // 2. Every scraped page costs a credit, so never ask for more pages than
+    //    the account can pay for (a batch would otherwise fail part-way with 402).
+    const credits = await getCredits(signal);
+    let pageLimit = MAX_PRODUCT_PAGES;
+    if (credits !== null) {
+      if (credits <= CREDIT_RESERVE) {
+        throw new HttpError(
+          `Olostep has ${credits} credits left; add credits to scrape competitor pages.`,
+          402
+        );
+      }
+      pageLimit = Math.min(pageLimit, credits - CREDIT_RESERVE);
+    }
 
     const productUrls: string[] = [];
     const seenUrl = new Set<string>();
-    for (const href of [...listingUrls, ...sitemapUrls]) {
-      const key = href.split("#")[0];
-      if (seenUrl.has(key) || isSkippedUrl(key) || !allowed(key)) continue;
+    let eligible = 0;
+    for (const href of candidates) {
+      const key = cleanUrl(href);
+      if (
+        !key ||
+        seenUrl.has(key) ||
+        !sameHost(origin, key) ||
+        isSkippedUrl(key) ||
+        isSitemapUrl(key) ||
+        ASSET_PATH.test(pathOf(key)) ||
+        !allowed(key)
+      ) {
+        continue;
+      }
       seenUrl.add(key);
-      productUrls.push(key);
-      if (productUrls.length >= MAX_PRODUCT_PAGES) break;
+      eligible += 1;
+      if (productUrls.length < pageLimit) productUrls.push(key);
     }
 
     console.log(
-      `[scrape] origin=${origin} sitemap=${sitemapUrls.length} listing=${listingUrls.length} fetch=${productUrls.length} via=olostep`
+      `[scrape] origin=${origin} via=${via} found=${candidates.length} eligible=${eligible} fetch=${productUrls.length} credits=${credits ?? "unknown"}`
     );
+    if (productUrls.length < eligible) {
+      console.log(
+        `[scrape] ${eligible - productUrls.length} pages left out (limit ${pageLimit}: max ${MAX_PRODUCT_PAGES}, credits ${credits ?? "unknown"})`
+      );
+    }
 
     try {
       await scrapeHtmlPages(productUrls, signal, async ({ html, url: pageUrl }) => {
@@ -684,4 +757,8 @@ const fetchWebsiteProducts = async ({
   return products;
 };
 
-export { fetchWebsiteProducts };
+export {
+  fetchWebsiteProducts,
+  // Exported for tests.
+  cleanUrl,
+};
